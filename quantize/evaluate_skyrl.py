@@ -42,7 +42,7 @@ SYSTEM_PROMPT = (
 
 EVAL_MD_PATH = Path(__file__).parent / "EVAL_skyrl.md"
 PREDICTIONS_DIR = Path(__file__).parent / "eval_predictions"
-THRESHOLDS = (4, 5, 6, 7, 8, 9)
+THRESHOLDS = (4, 5, 6, 7)
 LABEL_THRESHOLD = 6
 
 
@@ -155,6 +155,7 @@ def run_validation(dispatch, val_tokenized, tokenizer, batch_size, num_eval_samp
     rng = random.Random(seed)
     sample = rng.sample(val_tokenized, min(num_eval_samples, len(val_tokenized)))
 
+    # Token IDs for digit strings "0".."9"
     candidate_ids = [tokenizer.encode(str(i), add_special_tokens=False)[0] for i in range(10)]
 
     total_loss = 0.0
@@ -168,10 +169,10 @@ def run_validation(dispatch, val_tokenized, tokenizer, batch_size, num_eval_samp
         batch_examples = sample[i : i + batch_size]
         if not batch_examples:
             continue
+        num_batches += 1
 
         batch = collate_sft_batch(batch_examples, tokenizer)
         batch.metadata["candidate_token_ids"] = candidate_ids
-        num_batches += 1
 
         output = dispatch.forward("policy", batch)
         logprobs = output["output"]
@@ -254,7 +255,7 @@ def write_eval_md(model_name, metrics, thresholds=THRESHOLDS):
 
 
 def main():
-    model_path = os.environ.get("MODEL_PATH", "alphaXiv/filter-2b")
+    model_path = os.environ.get("MODEL_PATH", "alphaXiv/filter-4b")
     model_name = os.environ.get("MODEL_NAME", model_path)
     max_length = int(os.environ.get("MAX_LENGTH", "2048"))
     eval_batch_size = int(os.environ.get("EVAL_BATCH_SIZE", "64"))

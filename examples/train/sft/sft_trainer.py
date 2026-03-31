@@ -15,6 +15,7 @@ Usage:
 import json
 import os
 import random
+import shutil
 from pathlib import Path
 
 import ray
@@ -37,20 +38,27 @@ from skyrl.train.utils.tracking import Tracking
 
 SYSTEM_PROMPT = (
     "You will be given a query, the paper's title and abstract, and the text of one page of a PDF. "
-    "Output 1 if the page is relevant to answering the query, or 0 if it is not."
+    "Rate the page's relevance to the query on a scale from 0 (not relevant) to 9 (highly relevant)."
 )
 
 EVAL_MD_PATH = Path(__file__).parents[3] / "EVAL.md"
+THRESHOLDS = (4, 5, 6, 7)
 
 
 def get_sft_config() -> SkyRLTrainConfig:
     cfg = SkyRLTrainConfig()
 
+    num_gpus = int(os.environ.get("NUM_GPUS", "2"))
+
     cfg.trainer.policy.model.path = "Qwen/Qwen3.5-2B-Base"
-    cfg.trainer.placement.policy_num_gpus_per_node = int(os.environ.get("NUM_GPUS", "1"))
-    cfg.generator.inference_engine.tensor_parallel_size = 1
+    cfg.trainer.placement.policy_num_gpus_per_node = num_gpus
+    cfg.trainer.placement.colocate_all = False
+    cfg.trainer.placement.colocate_policy_ref = False
+    cfg.trainer.algorithm.use_kl_loss = False
+    cfg.trainer.algorithm.use_kl_in_reward = False
+    cfg.trainer.policy.sequence_parallel_size = num_gpus
     cfg.trainer.logger = os.environ.get("LOGGER", "console")
-    cfg.trainer.micro_train_batch_size_per_gpu = 2
+    cfg.trainer.micro_train_batch_size_per_gpu = 64
 
     validate_cfg(cfg)
     return cfg
@@ -75,7 +83,8 @@ def build_chat_messages(example: dict) -> list[dict]:
 
 def tokenize_sft_example(example: dict, tokenizer, max_length: int = 2048) -> dict:
     messages = build_chat_messages(example)
-    completion = str(example["label"])
+    label = max(0, min(9, example["label"] - 1))
+    completion = str(label)
 
     prompt_text = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
@@ -85,7 +94,7 @@ def tokenize_sft_example(example: dict, tokenizer, max_length: int = 2048) -> di
     full_tokens = tokenizer(full_text, add_special_tokens=False)
 
     if len(full_tokens["input_ids"]) > max_length:
-        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": example["label"], "_valid": False}
+        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": label, "_valid": False}
 
     prompt_tokens = tokenizer(prompt_text, add_special_tokens=False)
     prompt_len = len(prompt_tokens["input_ids"])
@@ -93,13 +102,13 @@ def tokenize_sft_example(example: dict, tokenizer, max_length: int = 2048) -> di
     num_actions = full_len - prompt_len
 
     if num_actions <= 0:
-        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": example["label"], "_valid": False}
+        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": label, "_valid": False}
 
     return {
         "input_ids": full_tokens["input_ids"],
         "attention_mask": full_tokens["attention_mask"],
         "num_actions": num_actions,
-        "label": example["label"],
+        "label": label,
         "_valid": True,
     }
 
@@ -130,11 +139,10 @@ def collate_sft_batch(examples: list, tokenizer) -> TrainingInputBatch:
     return batch
 
 
-def run_validation(dispatch, val_tokenized, tokenizer, batch_size, num_eval_samples=10000):
+def run_validation(dispatch, val_tokenized, tokenizer, batch_size, num_eval_samples=10000, thresholds=THRESHOLDS):
     sample = random.sample(val_tokenized, min(num_eval_samples, len(val_tokenized)))
 
-    token_id_0 = tokenizer.encode("0", add_special_tokens=False)[0]
-    token_id_1 = tokenizer.encode("1", add_special_tokens=False)[0]
+    candidate_ids = [tokenizer.encode(str(i), add_special_tokens=False)[0] for i in range(10)]
 
     total_loss = 0.0
     num_batches = 0
@@ -148,60 +156,73 @@ def run_validation(dispatch, val_tokenized, tokenizer, batch_size, num_eval_samp
             continue
 
         batch = collate_sft_batch(batch_examples, tokenizer)
+        batch.metadata["candidate_token_ids"] = candidate_ids
         num_batches += 1
 
-        examples_0 = [{**ex, "input_ids": ex["input_ids"][:-1] + [token_id_0]} for ex in batch_examples]
-        examples_1 = [{**ex, "input_ids": ex["input_ids"][:-1] + [token_id_1]} for ex in batch_examples]
+        output = dispatch.forward("policy", batch)
+        logprobs = output["output"]
 
-        output_0 = dispatch.forward("policy", collate_sft_batch(examples_0, tokenizer))
-        output_1 = dispatch.forward("policy", collate_sft_batch(examples_1, tokenizer))
-
-        logp_0 = output_0["output"].squeeze(-1)
-        logp_1 = output_1["output"].squeeze(-1)
-        preds = (logp_1 > logp_0).int().tolist()
+        preds = logprobs.argmax(dim=-1).tolist()
         if isinstance(preds, int):
             preds = [preds]
 
-        # Compute cross-entropy from the two log-probs per example
-        labels_t = torch.tensor([ex["label"] for ex in batch_examples], dtype=torch.float32)
-        correct_logp = labels_t * logp_1 + (1 - labels_t) * logp_0
+        labels_t = torch.tensor([ex["label"] for ex in batch_examples], dtype=torch.long)
+        correct_logp = logprobs[torch.arange(len(labels_t)), labels_t]
         total_loss += (-correct_logp.mean()).item()
 
         all_preds.extend(preds)
         all_labels.extend(ex["label"] for ex in batch_examples)
 
     avg_loss = total_loss / max(num_batches, 1)
-
-    tp = sum(p == 1 and g == 1 for p, g in zip(all_preds, all_labels))
-    fp = sum(p == 1 and g == 0 for p, g in zip(all_preds, all_labels))
-    fn = sum(p == 0 and g == 1 for p, g in zip(all_preds, all_labels))
     n = len(all_preds)
-    pct_pred_1 = sum(all_preds) / n * 100 if n else 0.0
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    avg_abs_dist = sum(abs(p - l) for p, l in zip(all_preds, all_labels)) / max(n, 1)
 
-    logger.info(
-        f"  pred_1%={pct_pred_1:.1f}%  precision={precision:.3f}  recall={recall:.3f}  f1={f1:.3f}"
-    )
+    logger.info(f"  avg_abs_distance={avg_abs_dist:.3f}")
 
-    return {
-        "loss": avg_loss,
-        "pct_pred_1": pct_pred_1,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-    }
+    result = {"loss": avg_loss, "avg_abs_dist": avg_abs_dist}
+    for t in thresholds:
+        bin_preds = [int(p >= t) for p in all_preds]
+        bin_labels = [int(l >= 6) for l in all_labels]
+        tp = sum(p == 1 and g == 1 for p, g in zip(bin_preds, bin_labels))
+        fp = sum(p == 1 and g == 0 for p, g in zip(bin_preds, bin_labels))
+        fn = sum(p == 0 and g == 1 for p, g in zip(bin_preds, bin_labels))
+        pct_pred_1 = sum(bin_preds) / n * 100 if n else 0.0
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+
+        result[f"t{t}/pct_pred_1"] = pct_pred_1
+        result[f"t{t}/precision"] = precision
+        result[f"t{t}/recall"] = recall
+        result[f"t{t}/f1"] = f1
+
+        logger.info(
+            f"  threshold={t}  pred_1%={pct_pred_1:.1f}%  precision={precision:.3f}  recall={recall:.3f}  f1={f1:.3f}"
+        )
+
+    return result
 
 
-def write_eval_md(eval_results):
+def write_eval_md(eval_results, thresholds=THRESHOLDS):
     with open(EVAL_MD_PATH, "w") as f:
         f.write("# Evaluation Results\n\n")
-        f.write("**Dataset:** alphaXiv/page-labels (validation split, 100 samples per eval)\n\n")
-        f.write("| Step | Val Loss | %Pred1 | Precision | Recall | F1 |\n")
-        f.write("|------|----------|--------|-----------|--------|------|\n")
+        f.write("**Dataset:** alphaXiv/page-labels (validation split)\n\n")
+        f.write("### Overall\n\n")
+        f.write("| Step | Val Loss | Avg Abs Dist |\n")
+        f.write("|------|----------|--------------|\n")
         for step, m in eval_results:
-            f.write(f"| {step} | {m['loss']:.4f} | {m['pct_pred_1']:.1f}% | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} |\n")
+            f.write(f"| {step} | {m['loss']:.4f} | {m['avg_abs_dist']:.3f} |\n")
+        f.write("\n")
+        for t in thresholds:
+            f.write(f"### Threshold {t}\n\n")
+            f.write("| Step | Val Loss | %Pred1 | Precision | Recall | F1 |\n")
+            f.write("|------|----------|--------|-----------|--------|------|\n")
+            for step, m in eval_results:
+                f.write(
+                    f"| {step} | {m['loss']:.4f} | {m[f't{t}/pct_pred_1']:.1f}% "
+                    f"| {m[f't{t}/precision']:.3f} | {m[f't{t}/recall']:.3f} | {m[f't{t}/f1']:.3f} |\n"
+                )
+            f.write("\n")
 
 
 def main():
@@ -223,6 +244,7 @@ def main():
     batch_size = int(os.environ.get("BATCH_SIZE", "4"))
     num_steps = int(os.environ.get("NUM_STEPS", "500"))
     eval_interval = int(os.environ.get("EVAL_INTERVAL", "50"))
+    eval_batch_size = int(os.environ.get("EVAL_BATCH_SIZE", "64"))
     learning_rate = float(os.environ.get("LEARNING_RATE", "1e-6"))
 
     logger.info("Loading tokenizer...")
@@ -248,6 +270,7 @@ def main():
         {"input_ids": ex["input_ids"], "attention_mask": ex["attention_mask"], "num_actions": ex["num_actions"], "label": ex["label"]}
         for ex in train_mapped
     ]
+    random.shuffle(tokenized_train)
     logger.info(f"Train: kept {len(tokenized_train)}/{len(train_dataset)} examples")
 
     logger.info("Tokenizing validation dataset...")
@@ -280,10 +303,14 @@ def main():
         colocate_all=False,
         sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
     )
-    ray.get(actor_group.async_init_model(cfg.trainer.policy.model.path))
+    ray.get(actor_group.async_init_model(cfg.trainer.policy.model.path, freeze_vision_encoder=True))
 
     dispatch = WorkerDispatch(cfg, policy_actor_group=actor_group)
     dispatch.set_lr("policy", learning_rate)
+
+    save_dir = Path(os.environ.get("SAVE_DIR", "checkpoints")).resolve()
+    max_saved = 4
+    saved_dirs: list[Path] = []
 
     eval_results = []
     logger.info(f"Starting SFT training for {num_steps} steps (eval every {eval_interval}), lr={learning_rate}...")
@@ -304,20 +331,30 @@ def main():
 
         if step % eval_interval == 0 or step == num_steps - 1:
             logger.info(f"Running validation at step {step}...")
-            val_metrics = run_validation(dispatch, tokenized_val, tokenizer, batch_size)
-            tracker.log(
-                {
-                    "val/loss": val_metrics["loss"],
-                    "val/pct_pred_1": val_metrics["pct_pred_1"],
-                    "val/precision": val_metrics["precision"],
-                    "val/recall": val_metrics["recall"],
-                    "val/f1": val_metrics["f1"],
-                },
-                step=step,
-            )
+            val_metrics = run_validation(dispatch, tokenized_val, tokenizer, eval_batch_size)
+            log_dict = {"val/loss": val_metrics["loss"], "val/avg_abs_dist": val_metrics["avg_abs_dist"]}
+            for t in THRESHOLDS:
+                log_dict[f"val/t{t}/pct_pred_1"] = val_metrics[f"t{t}/pct_pred_1"]
+                log_dict[f"val/t{t}/precision"] = val_metrics[f"t{t}/precision"]
+                log_dict[f"val/t{t}/recall"] = val_metrics[f"t{t}/recall"]
+                log_dict[f"val/t{t}/f1"] = val_metrics[f"t{t}/f1"]
+            tracker.log(log_dict, step=step)
             eval_results.append((step, val_metrics))
             write_eval_md(eval_results)
-            logger.info(f"Step {step}: train_loss={train_loss:.4f}, val_loss={val_metrics['loss']:.4f}, f1={val_metrics['f1']:.3f}")
+            f1_summary = " ".join(f"f1@{t}={val_metrics[f't{t}/f1']:.3f}" for t in THRESHOLDS)
+            logger.info(f"Step {step}: train_loss={train_loss:.4f}, val_loss={val_metrics['loss']:.4f}, {f1_summary}")
+
+            step_dir = save_dir / f"step_{step}"
+            step_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Saving model to {step_dir}...")
+            dispatch.save_hf_model("policy", str(step_dir), tokenizer)
+            saved_dirs.append(step_dir)
+            while len(saved_dirs) > max_saved:
+                old = saved_dirs.pop(0)
+                if old.exists():
+                    logger.info(f"Removing old checkpoint {old}")
+                    shutil.rmtree(old)
+
 
     write_eval_md(eval_results)
     logger.info(f"SFT training complete! Results written to {EVAL_MD_PATH}")

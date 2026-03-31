@@ -389,6 +389,7 @@ class HFModelWrapper(nn.Module):
         return_output=False,
         compute_entropy=False,
         entropy_requires_grad=True,
+        candidate_token_ids=None,
     ) -> torch.Tensor:
         """Returns action log probs"""
         position_ids = attention_mask.long().cumsum(-1) - 1
@@ -483,6 +484,22 @@ class HFModelWrapper(nn.Module):
                 )  # (1, nnz) -> (B, S)
 
             output["entropy"] = entropy_BS
+
+        if candidate_token_ids is not None:
+            cand_ids = torch.tensor(candidate_token_ids, device=logits_BSV.device, dtype=torch.long)
+            candidate_lp = torch.nn.functional.log_softmax(logits_BSV, dim=-1)[:, :, cand_ids]
+            if self.sequence_parallel_size > 1:
+                candidate_lp = gather_outputs_and_unpad(
+                    candidate_lp, gather_dim=1, unpad_dim=1, padding_size=pad_size
+                )
+            if self.use_sample_packing:
+                batch_size, seqlen = attention_mask.shape
+                candidate_lp = pad_input(
+                    candidate_lp.squeeze(0), indices=nnz_indices, batch=batch_size, seqlen=seqlen
+                )
+            if isinstance(num_actions, list):
+                num_actions = num_actions[0] if len(num_actions) == 1 else np.array(num_actions)
+            return candidate_lp[:, -(num_actions + 1), :]
 
         if isinstance(num_actions, list):
             if len(num_actions) == 1:
