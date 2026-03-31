@@ -101,8 +101,9 @@ def collate_sft_batch(examples: list, tokenizer) -> dict:
     return batch
 
 
-def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples=8000, thresholds=THRESHOLDS):
-    sample = random.sample(val_tokenized, min(num_eval_samples, len(val_tokenized)))
+def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples=8000, thresholds=THRESHOLDS, seed=42):
+    rng = random.Random(seed)
+    sample = rng.sample(val_tokenized, min(num_eval_samples, len(val_tokenized)))
 
     candidate_ids = [tokenizer.encode(str(i), add_special_tokens=False)[0] for i in range(10)]
 
@@ -132,8 +133,8 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
             outputs = model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=False)
             logits = outputs.logits  # [batch_size, seq_len, vocab_size]
         
-        # Get logits for the last token of each sequence
-        last_token_logits = logits[:, -1, :]  # [batch_size, vocab_size]
+        # Get logits at the last prompt position (predicts the completion digit)
+        last_token_logits = logits[:, -2, :]  # [batch_size, vocab_size]
         
         # Get logprobs for candidate tokens
         log_probs = torch.log_softmax(last_token_logits, dim=-1)
@@ -214,8 +215,8 @@ def main():
 
     logger.info("Loading tokenizer...")
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B-Base")
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    # if tokenizer.pad_token is None:
+    #     tokenizer.pad_token = tokenizer.eos_token
 
     logger.info("Loading validation dataset...")
     validation_dataset = load_dataset("alphaXiv/page-labels", split="validation")
@@ -234,14 +235,15 @@ def main():
         {"input_ids": ex["input_ids"], "attention_mask": ex["attention_mask"], "num_actions": ex["num_actions"], "label": ex["label"]}
         for ex in validation_mapped
     ]
+    random.seed(42)
     random.shuffle(tokenized_validation)
     logger.info(f"Validation: kept {len(tokenized_validation)}/{len(validation_dataset)} examples")
 
     # Models to evaluate
     models_to_eval = [
-        ("alphaXiv/filter-2b", "filter-2b"),
-        ("alphaXiv/filter-4b", "filter-4b"),
-        ("./quantized_models/filter-2b-awq-int4", "filter-2b-awq-int4"),
+        # ("alphaXiv/filter-2b", "filter-2b"),
+        # ("alphaXiv/filter-4b", "filter-4b"),
+        # ("./quantized_models/filter-2b-awq-int4", "filter-2b-awq-int4"),
         ("./quantized_models/filter-4b-awq-int4", "filter-4b-awq-int4"),
     ]
 
