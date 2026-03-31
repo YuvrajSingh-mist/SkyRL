@@ -23,8 +23,10 @@ SYSTEM_PROMPT = (
     "Rate the page's relevance to the query on a scale from 0 (not relevant) to 9 (highly relevant)."
 )
 
-EVAL_MD_PATH = Path(__file__).parent / "EVAL.md"
-THRESHOLDS = (4, 5, 6, 7, 9)
+EVAL_MD_PATH = Path(__file__).parent / "EVAL_test2.md"
+PREDICTIONS_DIR = Path(__file__).parent / "eval_predictions"
+THRESHOLDS = (4, 5, 6, 7, 8, 9)
+LABEL_THRESHOLD = 6
 
 
 def build_chat_messages(example: dict) -> list[dict]:
@@ -57,7 +59,9 @@ def tokenize_sft_example(example: dict, tokenizer, max_length: int = 2048) -> di
     full_tokens = tokenizer(full_text, add_special_tokens=False)
 
     if len(full_tokens["input_ids"]) > max_length:
-        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": label, "_valid": False}
+        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": label,
+                "query": example["query"], "title": example.get("title", ""), "page_num": example.get("pageNumber", -1),
+                "_valid": False}
 
     prompt_tokens = tokenizer(prompt_text, add_special_tokens=False)
     prompt_len = len(prompt_tokens["input_ids"])
@@ -65,13 +69,18 @@ def tokenize_sft_example(example: dict, tokenizer, max_length: int = 2048) -> di
     num_actions = full_len - prompt_len
 
     if num_actions <= 0:
-        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": label, "_valid": False}
+        return {"input_ids": [], "attention_mask": [], "num_actions": 0, "label": label,
+                "query": example["query"], "title": example.get("title", ""), "page_num": example.get("pageNumber", -1),
+                "_valid": False}
 
     return {
         "input_ids": full_tokens["input_ids"],
         "attention_mask": full_tokens["attention_mask"],
         "num_actions": num_actions,
         "label": label,
+        "query": example["query"],
+        "title": example.get("title", ""),
+        "page_num": example.get("pageNumber", -1),
         "_valid": True,
     }
 
@@ -101,7 +110,7 @@ def collate_sft_batch(examples: list, tokenizer) -> dict:
     return batch
 
 
-def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples=8000, thresholds=THRESHOLDS, seed=42):
+def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples=8000, thresholds=THRESHOLDS, seed=42, jsonl_path=None):
     rng = random.Random(seed)
     sample = rng.sample(val_tokenized, min(num_eval_samples, len(val_tokenized)))
 
@@ -111,6 +120,7 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
     num_batches = 0
     all_preds = []
     all_labels = []
+    all_meta = []
 
     num_total_batches = (len(sample) + batch_size - 1) // batch_size
     device = next(model.parameters()).device
@@ -150,6 +160,7 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
 
         all_preds.extend(preds)
         all_labels.extend(ex["label"] for ex in batch_examples)
+        all_meta.extend({"query": ex["query"], "title": ex["title"], "page_num": ex["page_num"]} for ex in batch_examples)
 
     avg_loss = total_loss / max(num_batches, 1)
     n = len(all_preds)
@@ -157,10 +168,23 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
 
     logger.info(f"  avg_abs_distance={avg_abs_dist:.3f}")
 
+    if jsonl_path is not None:
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(jsonl_path, "w") as f:
+            for pred, label, meta in zip(all_preds, all_labels, all_meta):
+                f.write(json.dumps({
+                    "pred": pred,
+                    "label": label,
+                    "bin_label": int(label >= LABEL_THRESHOLD),
+                    "label_threshold": LABEL_THRESHOLD,
+                    **meta,
+                }, ensure_ascii=False) + "\n")
+        logger.info(f"  Predictions written to {jsonl_path}")
+
     result = {"loss": avg_loss, "avg_abs_dist": avg_abs_dist}
     for t in thresholds:
         bin_preds = [int(p >= t) for p in all_preds]
-        bin_labels = [int(l >= 6) for l in all_labels]
+        bin_labels = [int(l >= LABEL_THRESHOLD) for l in all_labels]
         tp = sum(p == 1 and g == 1 for p, g in zip(bin_preds, bin_labels))
         fp = sum(p == 1 and g == 0 for p, g in zip(bin_preds, bin_labels))
         fn = sum(p == 0 and g == 1 for p, g in zip(bin_preds, bin_labels))
@@ -181,29 +205,31 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
     return result
 
 
-def write_eval_md(eval_results, thresholds=THRESHOLDS):
+def init_eval_md():
     with open(EVAL_MD_PATH, "w") as f:
         f.write("# Evaluation Results\n\n")
-        f.write("**Dataset:** alphaXiv/page-labels (test split, 8000 samples)\n")
+        f.write("**Dataset:** alphaXiv/page-labels (val split, 27100 samples)\n")
         f.write("**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4\n\n")
-        
-        for model_name, metrics in eval_results:
-            f.write(f"## Model: {model_name}\n\n")
-            f.write("### Overall\n\n")
-            f.write(f"| Loss | Avg Abs Dist |\n")
-            f.write(f"|------|------|\n")
-            f.write(f"| {metrics['loss']:.4f} | {metrics['avg_abs_dist']:.3f} |\n")
+
+
+def write_eval_md(model_name, metrics, thresholds=THRESHOLDS):
+    with open(EVAL_MD_PATH, "a") as f:
+        f.write(f"## Model: {model_name}\n\n")
+        f.write("### Overall\n\n")
+        f.write("| Loss | Avg Abs Dist |\n")
+        f.write("|------|------|\n")
+        f.write(f"| {metrics['loss']:.4f} | {metrics['avg_abs_dist']:.3f} |\n")
+        f.write("\n")
+
+        for t in thresholds:
+            f.write(f"### Threshold {t}\n\n")
+            f.write("| %Pred1 | Precision | Recall | F1 |\n")
+            f.write("|--------|-----------|--------|------|\n")
+            f.write(
+                f"| {metrics[f't{t}/pct_pred_1']:.1f}% "
+                f"| {metrics[f't{t}/precision']:.3f} | {metrics[f't{t}/recall']:.3f} | {metrics[f't{t}/f1']:.3f} |\n"
+            )
             f.write("\n")
-            
-            for t in thresholds:
-                f.write(f"### Threshold {t}\n\n")
-                f.write(f"| %Pred1 | Precision | Recall | F1 |\n")
-                f.write(f"|--------|-----------|--------|------|\n")
-                f.write(
-                    f"| {metrics[f't{t}/pct_pred_1']:.1f}% "
-                    f"| {metrics[f't{t}/precision']:.3f} | {metrics[f't{t}/recall']:.3f} | {metrics[f't{t}/f1']:.3f} |\n"
-                )
-                f.write("\n")
 
 
 def main():
@@ -232,7 +258,8 @@ def main():
     )
     validation_mapped = validation_mapped.filter(lambda ex: ex["_valid"], num_proc=num_workers)
     tokenized_validation = [
-        {"input_ids": ex["input_ids"], "attention_mask": ex["attention_mask"], "num_actions": ex["num_actions"], "label": ex["label"]}
+        {"input_ids": ex["input_ids"], "attention_mask": ex["attention_mask"], "num_actions": ex["num_actions"],
+         "label": ex["label"], "query": ex["query"], "title": ex["title"], "page_num": ex["page_num"]}
         for ex in validation_mapped
     ]
     random.seed(42)
@@ -241,20 +268,20 @@ def main():
 
     # Models to evaluate
     models_to_eval = [
-        # ("alphaXiv/filter-2b", "filter-2b"),
-        # ("alphaXiv/filter-4b", "filter-4b"),
+        ("alphaXiv/filter-2b", "filter-2b"),
+        ("alphaXiv/filter-4b", "filter-4b"),
         # ("./quantized_models/filter-2b-awq-int4", "filter-2b-awq-int4"),
-        ("./quantized_models/filter-4b-awq-int4", "filter-4b-awq-int4"),
+        # ("./quantized_models/filter-4b-awq-int4", "filter-4b-awq-int4"),
     ]
 
-    eval_results = []
-    
+    init_eval_md()
+
     for model_path, model_name in models_to_eval:
         try:
             logger.info(f"\n{'='*60}")
             logger.info(f"Loading model: {model_name} from {model_path}")
             logger.info(f"{'='*60}")
-            
+
             # Load models based on type
             if "awq" in model_name.lower():
                 # AWQ quantized models already have quantization, load as-is
@@ -265,33 +292,35 @@ def main():
                     trust_remote_code=True,
                 )
             else:
-                # Base models - use float16 for memory efficiency
-                logger.info(f"Loading base model in float16...")
+                # Base models - use bfloat16 for memory efficiency
+                logger.info(f"Loading base model brainfloat16...")
                 model = AutoModelForCausalLM.from_pretrained(
                     model_path,
-                    torch_dtype=torch.float16,
+                    torch_dtype=torch.bfloat16,
                     device_map=device,
                     trust_remote_code=True,
                 )
             model.eval()
-            
+
             logger.info(f"Running evaluation on {model_name}...")
-            val_metrics = run_validation(model, tokenizer, tokenized_validation, batch_size, num_eval_samples=27100)
-            eval_results.append((model_name, val_metrics))
-            
+            val_metrics = run_validation(model, tokenizer, tokenized_validation, batch_size, num_eval_samples=27100,
+                                         jsonl_path=PREDICTIONS_DIR / f"{model_name}.jsonl")
+
             f1_summary = " ".join(f"f1@{t}={val_metrics[f't{t}/f1']:.3f}" for t in THRESHOLDS)
             logger.info(f"\n{model_name}: val_loss={val_metrics['loss']:.4f}, {f1_summary}\n")
-            
+
+            write_eval_md(model_name, val_metrics)
+            logger.info(f"Results for {model_name} written to {EVAL_MD_PATH}")
+
             # Free up memory
             del model
             import gc
             gc.collect()
             torch.cuda.empty_cache()
-            
+
         except Exception as e:
             logger.error(f"Error evaluating {model_name}: {e}", exc_info=True)
 
-    write_eval_md(eval_results)
     logger.info(f"\nEvaluation complete! Results written to {EVAL_MD_PATH}")
 
 
