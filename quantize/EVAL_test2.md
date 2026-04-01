@@ -9,85 +9,95 @@
 
 | Loss | Avg Abs Dist |
 |------|------|
-| 2.8043 | 0.824 |
+| 2.8047 | 0.822 |
 
 ### Threshold 4
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 65.9% | 0.666 | 0.981 | 0.794 |
+| 65.8% | 0.410 | 0.988 | 0.579 |
 
 ### Threshold 5
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 61.4% | 0.707 | 0.969 | 0.818 |
+| 61.3% | 0.438 | 0.983 | 0.606 |
 
 ### Threshold 6
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 47.4% | 0.835 | 0.884 | 0.859 |
+| 47.3% | 0.551 | 0.954 | 0.699 |
 
 ### Threshold 7
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 28.9% | 0.929 | 0.600 | 0.729 |
+| 28.9% | 0.756 | 0.798 | 0.776 |
 
 ### Threshold 8
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 14.2% | 0.967 | 0.306 | 0.465 |
+| 14.2% | 0.912 | 0.473 | 0.623 |
 
 ### Threshold 9
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 3.7% | 0.974 | 0.081 | 0.149 |
+| 3.7% | 0.970 | 0.132 | 0.232 |
+# Evaluation Results
+# Evaluation Results
 
-## Model: filter-4b
+**Dataset:** alphaXiv/page-labels (val split, 27100 samples)
+**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4
+
+## Model: filter-2b-awq-int4
 
 ### Overall
 
 | Loss | Avg Abs Dist |
 |------|------|
-| 1.1390 | 0.667 |
+| 2.7106 | 0.845 |
 
 ### Threshold 4
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 62.8% | 0.703 | 0.986 | 0.821 |
+| 65.0% | 0.415 | 0.988 | 0.585 |
 
 ### Threshold 5
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 62.0% | 0.711 | 0.985 | 0.826 |
+| 60.9% | 0.442 | 0.984 | 0.610 |
 
 ### Threshold 6
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 45.0% | 0.878 | 0.884 | 0.881 |
+| 45.5% | 0.565 | 0.942 | 0.707 |
 
 ### Threshold 7
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 21.7% | 0.984 | 0.476 | 0.642 |
+| 28.0% | 0.762 | 0.781 | 0.771 |
 
 ### Threshold 8
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 12.3% | 0.990 | 0.272 | 0.427 |
+| 13.3% | 0.915 | 0.445 | 0.598 |
 
 ### Threshold 9
 
 | %Pred1 | Precision | Recall | F1 |
 |--------|-----------|--------|------|
-| 3.2% | 0.993 | 0.071 | 0.132 |
+| 3.2% | 0.964 | 0.113 | 0.202 |
+
+# Evaluation Results
+
+**Dataset:** alphaXiv/page-labels (val split, 27100 samples)
+**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4
 

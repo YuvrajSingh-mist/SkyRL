@@ -28,6 +28,15 @@ uv pip install "transformers>=5.0.0"
 echo "==> Installing llmcompressor from git main"
 uv pip install "git+https://github.com/vllm-project/llm-compressor.git"
 
+# ── compressed-tensors (needed for AWQ models) ────────────────────────────────
+# NOTE: compressed-tensors pins transformers<5.0.0, so we reinstall from source after
+echo "==> Installing compressed-tensors"
+uv pip install compressed-tensors
+
+# Re-install transformers from source to restore Qwen3.5 support after compressed-tensors downgrade
+echo "==> Reinstalling transformers from source (compressed-tensors downgrades it)"
+uv pip install --upgrade "git+https://github.com/huggingface/transformers.git"
+
 # ── Supporting packages ────────────────────────────────────────────────────────
 echo "==> Installing accelerate, datasets, etc."
 uv pip install accelerate datasets tqdm huggingface_hub

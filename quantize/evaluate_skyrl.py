@@ -42,8 +42,8 @@ SYSTEM_PROMPT = (
 
 EVAL_MD_PATH = Path(__file__).parent / "EVAL_skyrl.md"
 PREDICTIONS_DIR = Path(__file__).parent / "eval_predictions"
-THRESHOLDS = (4, 5, 6, 7)
-LABEL_THRESHOLD = 6
+THRESHOLDS = (4, 5, 6, 7, 8, 9)
+LABEL_THRESHOLD = 7
 
 
 def get_eval_config(model_path: str) -> SkyRLTrainConfig:
@@ -291,7 +291,7 @@ def main():
         lambda ex: tokenize_sft_example(ex, tokenizer, max_length),
         num_proc=num_workers,
         remove_columns=val_dataset.column_names,
-        desc="Tokenizing val",
+        desc="Tokenizing validation",
     )
     val_mapped = val_mapped.filter(lambda ex: ex["_valid"], num_proc=num_workers)
     tokenized_val = [
@@ -324,7 +324,7 @@ def main():
 
     dispatch = WorkerDispatch(cfg, policy_actor_group=actor_group)
 
-    with open(EVAL_MD_PATH, "w") as f:
+    with open(EVAL_MD_PATH, "a") as f:
         f.write("# Evaluation Results (SkyRL forward pass)\n\n")
         f.write("**Dataset:** alphaXiv/page-labels (validation split)\n\n")
 
@@ -336,7 +336,7 @@ def main():
     )
 
     f1_summary = " ".join(f"f1@{t}={val_metrics[f't{t}/f1']:.3f}" for t in THRESHOLDS)
-    logger.info(f"\n{model_name}: val_loss={val_metrics['loss']:.4f}, {f1_summary}\n")
+    logger.info(f"\n{model_name}: validation_loss={val_metrics['loss']:.4f}, {f1_summary}\n")
 
     write_eval_md(model_name, val_metrics)
     logger.info(f"Results written to {EVAL_MD_PATH}")

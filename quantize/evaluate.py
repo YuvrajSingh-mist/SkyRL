@@ -26,7 +26,7 @@ SYSTEM_PROMPT = (
 EVAL_MD_PATH = Path(__file__).parent / "EVAL_test2.md"
 PREDICTIONS_DIR = Path(__file__).parent / "eval_predictions"
 THRESHOLDS = (4, 5, 6, 7, 8, 9)
-LABEL_THRESHOLD = 6
+LABEL_THRESHOLD = 7
 
 
 def build_chat_messages(example: dict) -> list[dict]:
@@ -143,8 +143,9 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
             outputs = model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=False)
             logits = outputs.logits  # [batch_size, seq_len, vocab_size]
         
-        # Get logits at the last prompt position (predicts the completion digit)
-        last_token_logits = logits[:, -2, :]  # [batch_size, vocab_size]
+        # Get logits at the prediction position (accounts for variable num_actions)
+        num_actions = batch["response_length"]
+        last_token_logits = logits[:, -(num_actions + 1), :]  # [batch_size, vocab_size]
         
         # Get logprobs for candidate tokens
         log_probs = torch.log_softmax(last_token_logits, dim=-1)
@@ -206,7 +207,7 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
 
 
 def init_eval_md():
-    with open(EVAL_MD_PATH, "w") as f:
+    with open(EVAL_MD_PATH, "a") as f:
         f.write("# Evaluation Results\n\n")
         f.write("**Dataset:** alphaXiv/page-labels (val split, 27100 samples)\n")
         f.write("**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4\n\n")
@@ -241,8 +242,8 @@ def main():
 
     logger.info("Loading tokenizer...")
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B-Base")
-    # if tokenizer.pad_token is None:
-    #     tokenizer.pad_token = tokenizer.eos_token
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     logger.info("Loading validation dataset...")
     validation_dataset = load_dataset("alphaXiv/page-labels", split="validation")
@@ -268,10 +269,10 @@ def main():
 
     # Models to evaluate
     models_to_eval = [
-        ("alphaXiv/filter-2b", "filter-2b"),
-        ("alphaXiv/filter-4b", "filter-4b"),
-        # ("./quantized_models/filter-2b-awq-int4", "filter-2b-awq-int4"),
-        # ("./quantized_models/filter-4b-awq-int4", "filter-4b-awq-int4"),
+        # ("alphaXiv/filter-4b", "filter-4b"),
+        # ("alphaXiv/filter-2b", "filter-2b"),
+        # ("alphaXiv/filter-2b-awq-int4", "filter-2b-awq-int4"),
+        ("alphaXiv/filter-4b-awq-int4", "filter-4b-awq-int4"),
     ]
 
     init_eval_md()
