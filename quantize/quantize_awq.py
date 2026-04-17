@@ -1,91 +1,54 @@
-"""
-AWQ int4 quantization for alphaXiv/filter-2b and filter-4b (Qwen3.5-based).
-
-Scheme: W4A16_ASYM — weight-only int4 asymmetric, activations remain bfloat16.
-  - Asymmetric is better than symmetric for small models.
-  - lm_head excluded: preserves the 1-9 score token distribution exactly.
-
-Usage:
-    python quantize/quantize_awq.py [--model-size 2b|4b|both]
-"""
-
-import argparse
-import os
-
-from datasets import load_from_disk
-from huggingface_hub import login as _hf_login
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-_hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-if _hf_token:
-    _hf_login(token=_hf_token, add_to_git_credential=False)
+from compressed_tensors.offload import dispatch_model
+from compressed_tensors.utils import save_mtp_tensors_to_checkpoint
+from transformers import AutoProcessor, AutoModelForCausalLM
 
 from llmcompressor import oneshot
-from llmcompressor.modifiers.awq import AWQModifier
+from llmcompressor.modifiers.quantization import QuantizationModifier
 
-MODELS = {
-    "2b": ("alphaXiv/filter-2b", "quantized_models/filter-2b-awq-int4"),
-    "4b": ("alphaXiv/filter-4b", "quantized_models/filter-4b-awq-int4"),
-}
+# Load model.
+MODEL_ID = "alphaXiv/filter-0.8b"
+model = AutoModelForCausalLM.from_pretrained(
+    MODEL_ID, dtype="auto", trust_remote_code=True
+)
+processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
 
-CALIBRATION_DIR = "quantize/calibration_data"
-NUM_CALIBRATION_SAMPLES = 64
-MAX_SEQ_LENGTH = 256
+# Configure the quantization algorithm and scheme.
+# In this case, we:
+#   * quantize the weights to fp4 with per group 32 via ptq
+#   * skip the visual encoder, lm_head, and linear attention
+#   (Gated DeltaNet fused projections are incompatible with microscale formats)
 
-def quantize_model(model_id: str, output_dir: str, calibration_dataset) -> None:
-    print(f"\n{'='*60}")
-    print(f"AWQ quantization: {model_id}")
-    print(f"  Output: {output_dir}")
-    print(f"  Scheme: W4A16_ASYM, ignore lm_head")
-    print(f"  Calibration samples: {len(calibration_dataset)}")
-    print(f"{'='*60}\n")
+# No need to include mtp layers as they are not loaded
+# through Qwen3_5ForConditionalGeneration
+recipe = QuantizationModifier(
+    targets="Linear",
+    scheme="W8A8",
+    ignore=[
+        "lm_head",
+        "re:.*visual.*",
+        "re:.*linear_attn.*",
+    ],
+)
 
-    recipe = [
-        AWQModifier(
-            scheme="W4A16_ASYM",
-            targets=["Linear"],
-            ignore=["lm_head"],
-        )
-    ]
+# Apply quantization.
+oneshot(model=model, recipe=recipe)
 
-    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id, device_map="auto", torch_dtype="auto", token=hf_token
-    )
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, token=hf_token)
+print("\n\n========== SAMPLE GENERATION ==============")
+dispatch_model(model)
+messages = [{"role": "user", "content": "Hello my name is"}]
+prompt = processor.apply_chat_template(
+    messages, tokenize=False, add_generation_prompt=True
+)
+inputs = processor(text=prompt, return_tensors="pt").to(model.device)
+output = model.generate(**inputs, max_new_tokens=100)
+print(processor.decode(output[0], skip_special_tokens=True))
+print("==========================================\n\n")
 
-    oneshot(
-        processor=tokenizer,
-        model=model,
-        dataset=calibration_dataset,
-        recipe=recipe,
-        max_seq_length=MAX_SEQ_LENGTH,
-        num_calibration_samples=NUM_CALIBRATION_SAMPLES,
-    )
+# Save to disk in compressed-tensors format.
+SAVE_DIR = MODEL_ID.rstrip("/").split("/")[-1] + "-W8A8"
+model.save_pretrained(SAVE_DIR, save_compressed=True)
+processor.save_pretrained(SAVE_DIR)
 
-    os.makedirs(output_dir, exist_ok=True)
-    model.save_pretrained(output_dir, save_compressed=True)
-    tokenizer.save_pretrained(output_dir)
-    print(f"\nSaved quantized model to {output_dir}")
-
-
-def main():
-    parser = argparse.ArgumentParser(description="AWQ int4 quantization")
-    parser.add_argument("--model-size", choices=["2b", "4b", "both"], default="both")
-    parser.add_argument("--calibration-dir", default=CALIBRATION_DIR)
-    args = parser.parse_args()
-
-    print(f"Loading calibration dataset from {args.calibration_dir} ...")
-    calibration_dataset = load_from_disk(args.calibration_dir)
-    print(f"  {len(calibration_dataset)} samples loaded")
-
-    sizes = ["2b", "4b"] if args.model_size == "both" else [args.model_size]
-    for size in sizes:
-        model_id, output_dir = MODELS[size]
-        quantize_model(model_id, output_dir, calibration_dataset)
-
-    print("\nAWQ quantization complete.")
-
-
-if __name__ == "__main__":
-    main()
+# MTP layers are excluded from the model through Qwen3_5ForConditionalGeneration
+# Save them as-is from the original checkpoint into the quantized output.
+# save_mtp_tensors_to_checkpoint(source_model=MODEL_ID, dest_dir=SAVE_DIR)

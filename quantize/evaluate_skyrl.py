@@ -49,7 +49,7 @@ LABEL_THRESHOLD = 7
 def get_eval_config(model_path: str) -> SkyRLTrainConfig:
     cfg = SkyRLTrainConfig()
 
-    num_gpus = int(os.environ.get("NUM_GPUS", "2"))
+    num_gpus = int(os.environ.get("NUM_GPUS", "1"))
 
     cfg.trainer.policy.model.path = model_path
     cfg.trainer.placement.policy_num_gpus_per_node = num_gpus
@@ -57,7 +57,7 @@ def get_eval_config(model_path: str) -> SkyRLTrainConfig:
     cfg.trainer.placement.colocate_policy_ref = False
     cfg.trainer.algorithm.use_kl_loss = False
     cfg.trainer.algorithm.use_kl_in_reward = False
-    cfg.trainer.policy.sequence_parallel_size = num_gpus
+    cfg.trainer.policy.sequence_parallel_size = 1
     cfg.trainer.logger = "console"
     cfg.trainer.micro_train_batch_size_per_gpu = 64
 
@@ -255,11 +255,17 @@ def write_eval_md(model_name, metrics, thresholds=THRESHOLDS):
 
 
 def main():
-    model_path = os.environ.get("MODEL_PATH", "alphaXiv/filter-4b")
+    model_path = os.environ.get("MODEL_PATH", "/workspace/filter-0.8b-W8A8")
     model_name = os.environ.get("MODEL_NAME", model_path)
+    dataset_id = os.environ.get("DATASET_ID", "alphaXiv/page-labels")
     max_length = int(os.environ.get("MAX_LENGTH", "2048"))
     eval_batch_size = int(os.environ.get("EVAL_BATCH_SIZE", "64"))
     num_eval_samples = int(os.environ.get("NUM_EVAL_SAMPLES", "27100"))
+    hf_token = (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGINGFACE_TOKEN")
+        or os.environ.get("HF_ACCESS_TOKEN")
+    )
 
     cfg = get_eval_config(model_path)
 
@@ -281,8 +287,8 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    logger.info("Loading validation dataset...")
-    val_dataset = load_dataset("alphaXiv/page-labels", split="validation")
+    logger.info(f"Loading validation dataset from {dataset_id}...")
+    val_dataset = load_dataset(dataset_id, split="validation", token=hf_token)
 
     num_workers = min(os.cpu_count() or 1, 8)
 
@@ -326,7 +332,7 @@ def main():
 
     with open(EVAL_MD_PATH, "a") as f:
         f.write("# Evaluation Results (SkyRL forward pass)\n\n")
-        f.write("**Dataset:** alphaXiv/page-labels (validation split)\n\n")
+        f.write(f"**Dataset:** {dataset_id} (validation split)\n\n")
 
     logger.info(f"Running evaluation for {model_name}...")
     val_metrics = run_validation(

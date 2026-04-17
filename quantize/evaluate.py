@@ -137,15 +137,24 @@ def run_validation(model, tokenizer, val_tokenized, batch_size, num_eval_samples
         # Move batch to device
         input_ids = batch["sequences"].to(device)
         attention_mask = batch["attention_mask"].to(device)
-        
-        # Get model output
-        with torch.no_grad():
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=False)
-            logits = outputs.logits  # [batch_size, seq_len, vocab_size]
-        
-        # Get logits at the prediction position (accounts for variable num_actions)
+
+        # Only keep the logits we actually need: the `num_actions+1` tail positions.
+        # This avoids materialising the full [B, seq_len, vocab] tensor which can be
+        # ~19 GB for Qwen's 151k vocab at batch=16, seq_len=2048.
         num_actions = batch["response_length"]
-        last_token_logits = logits[:, -(num_actions + 1), :]  # [batch_size, vocab_size]
+        with torch.no_grad():
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=False,
+                logits_to_keep=num_actions + 1,
+            )
+            # logits shape: [batch, num_actions+1, vocab]  (only the kept tail)
+            logits = outputs.logits
+
+        # The prediction position is the first of the kept tail (= -(num_actions+1) globally)
+        last_token_logits = logits[:, 0, :]  # [batch_size, vocab_size]
+        del logits
         
         # Get logprobs for candidate tokens
         log_probs = torch.log_softmax(last_token_logits, dim=-1)
@@ -234,8 +243,14 @@ def write_eval_md(model_name, metrics, thresholds=THRESHOLDS):
 
 
 def main():
+    dataset_id = os.environ.get("DATASET_ID", "alphaXiv/page-labels")
     max_length = int(os.environ.get("MAX_LENGTH", "2048"))
-    batch_size = int(os.environ.get("BATCH_SIZE", "16"))  # Reduced for GPU memory
+    batch_size = int(os.environ.get("BATCH_SIZE", "4"))  # keep small: logits tensor is [B, seq_len, vocab]
+    hf_token = (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGINGFACE_TOKEN")
+        or os.environ.get("HF_ACCESS_TOKEN")
+    )
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
@@ -245,8 +260,8 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    logger.info("Loading validation dataset...")
-    validation_dataset = load_dataset("alphaXiv/page-labels", split="validation")
+    logger.info(f"Loading validation dataset from {dataset_id}...")
+    validation_dataset = load_dataset(dataset_id, split="validation", token=hf_token)
     
     num_workers = min(os.cpu_count() or 1, 8)
 
@@ -272,7 +287,7 @@ def main():
         # ("alphaXiv/filter-4b", "filter-4b"),
         # ("alphaXiv/filter-2b", "filter-2b"),
         # ("alphaXiv/filter-2b-awq-int4", "filter-2b-awq-int4"),
-        ("alphaXiv/filter-4b-awq-int4", "filter-4b-awq-int4"),
+        ("/workspace/filter-0.8b-W8A8", "filter-0.8b-awq-int8"),
     ]
 
     init_eval_md()
