@@ -1,14 +1,14 @@
 from compressed_tensors.offload import dispatch_model
-from compressed_tensors.utils import save_mtp_tensors_to_checkpoint
+# from compressed_tensors.utils import save_mtp_tensors_to_checkpoint
 from transformers import AutoProcessor, AutoModelForCausalLM
 
 from llmcompressor import oneshot
 from llmcompressor.modifiers.quantization import QuantizationModifier
 
 # Load model.
-MODEL_ID = "alphaXiv/filter-0.8b"
+MODEL_ID = "alphaXiv/filter-0.5b"
 model = AutoModelForCausalLM.from_pretrained(
-    MODEL_ID, dtype="auto", trust_remote_code=True
+    MODEL_ID, dtype="auto", trust_remote_code=True, attn_implementation="eager"
 )
 processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
 
@@ -25,8 +25,8 @@ recipe = QuantizationModifier(
     scheme="W8A8",
     ignore=[
         "lm_head",
-        "re:.*visual.*",
-        "re:.*linear_attn.*",
+        # "re:.*visual.*",
+        # "re:.*linear_attn.*",
     ],
 )
 
@@ -34,14 +34,17 @@ recipe = QuantizationModifier(
 oneshot(model=model, recipe=recipe)
 
 print("\n\n========== SAMPLE GENERATION ==============")
-dispatch_model(model)
-messages = [{"role": "user", "content": "Hello my name is"}]
-prompt = processor.apply_chat_template(
-    messages, tokenize=False, add_generation_prompt=True
-)
-inputs = processor(text=prompt, return_tensors="pt").to(model.device)
-output = model.generate(**inputs, max_new_tokens=100)
-print(processor.decode(output[0], skip_special_tokens=True))
+try:
+    # dispatch_model(model)
+    messages = [{"role": "user", "content": "Hello my name is"}]
+    prompt = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    inputs = processor(text=prompt, return_tensors="pt").to(model.device)
+    output = model.generate(**inputs, max_new_tokens=100)
+    print(processor.decode(output[0], skip_special_tokens=True))
+except Exception as e:
+    print(f"Sample generation failed (non-fatal): {e}")
 print("==========================================\n\n")
 
 # Save to disk in compressed-tensors format.

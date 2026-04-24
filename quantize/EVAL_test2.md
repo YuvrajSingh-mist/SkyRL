@@ -165,3 +165,23 @@
 |--------|-----------|--------|------|
 | 3.3% | 0.937 | 0.114 | 0.203 |
 
+# Evaluation Results
+
+**Dataset:** alphaXiv/page-labels (val split, 27100 samples)
+**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4
+
+# Evaluation Results
+
+**Dataset:** alphaXiv/page-labels (val split, 27100 samples)
+**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4
+
+# Evaluation Results
+
+**Dataset:** alphaXiv/page-labels (val split, 27100 samples)
+**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4
+
+# Evaluation Results
+
+**Dataset:** alphaXiv/page-labels (val split, 27100 samples)
+**Models:** filter-2b, filter-4b, filter-2b-awq-int4, filter-4b-awq-int4
+

@@ -255,39 +255,17 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Using device: {device}")
 
-    logger.info("Loading tokenizer...")
-    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B-Base")
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
     logger.info(f"Loading validation dataset from {dataset_id}...")
     validation_dataset = load_dataset(dataset_id, split="validation", token=hf_token)
-    
-    num_workers = min(os.cpu_count() or 1, 8)
 
-    logger.info(f"Tokenizing validation dataset with {num_workers} workers...")
-    validation_mapped = validation_dataset.map(
-        lambda ex: tokenize_sft_example(ex, tokenizer, max_length),
-        num_proc=num_workers,
-        remove_columns=validation_dataset.column_names,
-        desc="Tokenizing validation dataset",
-    )
-    validation_mapped = validation_mapped.filter(lambda ex: ex["_valid"], num_proc=num_workers)
-    tokenized_validation = [
-        {"input_ids": ex["input_ids"], "attention_mask": ex["attention_mask"], "num_actions": ex["num_actions"],
-         "label": ex["label"], "query": ex["query"], "title": ex["title"], "page_num": ex["page_num"]}
-        for ex in validation_mapped
-    ]
-    random.seed(42)
-    random.shuffle(tokenized_validation)
-    logger.info(f"Validation: kept {len(tokenized_validation)}/{len(validation_dataset)} examples")
+    num_workers = min(os.cpu_count() or 1, 8)
 
     # Models to evaluate
     models_to_eval = [
         # ("alphaXiv/filter-4b", "filter-4b"),
         # ("alphaXiv/filter-2b", "filter-2b"),
         # ("alphaXiv/filter-2b-awq-int4", "filter-2b-awq-int4"),
-        ("/workspace/filter-0.8b-W8A8", "filter-0.8b-awq-int8"),
+        ("/workspace/SkyRL/quantize/filter-0.5b-W8A8", "filter-0.5b-W8A8"),
     ]
 
     init_eval_md()
@@ -298,6 +276,29 @@ def main():
             logger.info(f"Loading model: {model_name} from {model_path}")
             logger.info(f"{'='*60}")
 
+            # Load tokenizer from the model itself so vocab sizes always match
+            logger.info(f"Loading tokenizer from {model_path}...")
+            tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+
+            logger.info(f"Tokenizing validation dataset with {num_workers} workers...")
+            validation_mapped = validation_dataset.map(
+                lambda ex: tokenize_sft_example(ex, tokenizer, max_length),
+                num_proc=num_workers,
+                remove_columns=validation_dataset.column_names,
+                desc=f"Tokenizing for {model_name}",
+            )
+            validation_mapped = validation_mapped.filter(lambda ex: ex["_valid"], num_proc=num_workers)
+            tokenized_validation = [
+                {"input_ids": ex["input_ids"], "attention_mask": ex["attention_mask"], "num_actions": ex["num_actions"],
+                 "label": ex["label"], "query": ex["query"], "title": ex["title"], "page_num": ex["page_num"]}
+                for ex in validation_mapped
+            ]
+            random.seed(42)
+            random.shuffle(tokenized_validation)
+            logger.info(f"Validation: kept {len(tokenized_validation)}/{len(validation_dataset)} examples")
+
             # Load models based on type
             if "awq" in model_name.lower():
                 # AWQ quantized models already have quantization, load as-is
@@ -306,15 +307,17 @@ def main():
                     model_path,
                     device_map=device,
                     trust_remote_code=True,
+                    attn_implementation="eager",
                 )
             else:
                 # Base models - use bfloat16 for memory efficiency
-                logger.info(f"Loading base model brainfloat16...")
+                logger.info(f"Loading base model bfloat16...")
                 model = AutoModelForCausalLM.from_pretrained(
                     model_path,
-                    torch_dtype=torch.bfloat16,
+                    dtype=torch.bfloat16,
                     device_map=device,
                     trust_remote_code=True,
+                    attn_implementation="eager",
                 )
             model.eval()
 
